@@ -2482,7 +2482,10 @@ def invocar_lambda(cliente, nome_lambda):
     if resposta.get("FunctionError") or resposta.get("StatusCode") != 200:
         raise RuntimeError(f"Lambda falhou: {resposta.get('FunctionError')}: {texto[:2000]}")
     resultado = json.loads(texto)
-    # Contrato do lambda_handler atual: statusCode=200 e body JSON.
+    # Backlog não é conclusão: o lote seguinte só pode avançar após drenar a Gold.
+    if isinstance(resultado, dict) and resultado.get("statusCode") == 202:
+        raise RuntimeError("Lambda ainda tem pendências; retome a Gold antes do próximo lote")
+    # Contrato do lambda_handler: statusCode=200 e body JSON.
     if not isinstance(resultado, dict) or resultado.get("statusCode") != 200:
         raise RuntimeError(f"Lambda não confirmou sucesso: {texto[:2000]}")
     corpo_resultado = resultado.get("body")
@@ -2498,6 +2501,8 @@ def invocar_lambda(cliente, nome_lambda):
             or ("statusCode" in parte and parte["statusCode"] != 200)
         ):
             raise RuntimeError(f"Erro no conteúdo da Lambda: {texto[:2000]}")
+    if isinstance(corpo_resultado, dict) and corpo_resultado.get("pendente") is False:
+        return
     if corpo_resultado != "Pipeline Silver + Gold finalizado com sucesso!":
         raise RuntimeError(f"Confirmação inesperada da Lambda: {texto[:2000]}")
 
