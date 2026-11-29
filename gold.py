@@ -1,5 +1,6 @@
 """Lê os CSVs da trusted e publica lotes JSON e resumos separados no client."""
 import io
+import os
 import time
 import boto3
 import pandas as pd
@@ -9,6 +10,7 @@ import hashlib
 import sqlite3
 import math
 import requests
+from etl.operacao_etl import acompanhar_etapa, registrar_log, verificar_recursos, TempoInsuficiente, gravacoes_permitidas, chaves_do_evento
 from silver import processar_arquivos as processar_silver
 from contextlib import closing
 from pathlib import Path
@@ -26,7 +28,7 @@ from formato_gold import (
     para_cada_medida_com_recurso
 )
 
-BUCKET = "buckettavares"
+BUCKET = os.environ.get("BUCKET_DESTINO", "bucket-coretrace")
 SILVER = "trusted/"
 GOLD = "client/"
 
@@ -35,7 +37,7 @@ GOLD = "client/"
 FUSO_DIA = "America/Sao_Paulo"
 
 # Mesma API e mesma convenção de URL que capturas/captura.py já usa.
-API_BASE_URL = "http://localhost:3333"
+API_BASE_URL = os.environ.get("API_BASE_URL", "http://localhost:3333").rstrip("/")
 
 s3 = boto3.client("s3")
 
@@ -72,18 +74,42 @@ def buscar_limites_perfil(token_instalacao, token_perfil_servidor):
         )
         return None
 
-    # Agrupamos pelo nome_coluna, que é a mesma chave usada no campo "metrica" das leituras.
-    limites_por_metrica = {}
-    for componente in resposta.json():
-        limites_por_metrica[componente["nome_coluna"]] = {
-            "operador": componente.get("operador"),
-            "limite_atencao": componente.get("limite_atencao"),
-            "limite_critico": componente.get("limite_critico"),
-            "operador_2": componente.get("operador_2"),
-            "limite_atencao_2": componente.get("limite_atencao_2"),
-            "limite_critico_2": componente.get("limite_critico_2"),
-        }
-    return limites_por_metrica
+    # A API pode devolver HTML, JSON de erro ou DECIMAL como texto.
+    # Uma resposta inválida não pode classificar o servidor como normal.
+    try:
+        componentes = resposta.json()
+        if not isinstance(componentes, list):
+            raise ValueError("Resposta deve ser uma lista")
+        limites_por_metrica = {}
+        for componente in componentes:
+            nome = componente["nome_coluna"]
+            if not isinstance(nome, str) or not nome.strip():
+                raise ValueError("Metrica sem nome")
+            limites = {}
+            for campo in ("operador", "operador_2"):
+                operador = componente.get(campo)
+                if operador is not None:
+                    operador = operador.strip()
+                    if operador not in ("", ">", ">=", "<", "<=", "=", "==", "!=", "<>"):
+                        raise ValueError("Operador invalido")
+                limites[campo] = operador
+            for campo in ("limite_atencao", "limite_critico", "limite_atencao_2", "limite_critico_2"):
+                valor = componente.get(campo)
+                if valor is not None:
+                    if isinstance(valor, bool):
+                        raise ValueError("Limite booleano")
+                    valor = float(valor)
+                    if not math.isfinite(valor):
+                        raise ValueError("Limite nao finito")
+                limites[campo] = valor
+            # Componentes de inventário sem limiares não oferecem classificação.
+            if (any(limites[c] is not None for c in ("limite_atencao", "limite_critico")) or
+                (limites["operador_2"] and any(limites[c] is not None for c in ("limite_atencao_2", "limite_critico_2")))):
+                limites_por_metrica[nome.strip().lower()] = limites
+        return limites_por_metrica
+    except (ValueError, TypeError, KeyError, AttributeError):
+        print("Aviso: resposta invalida da API de limites; classificacao indisponivel.")
+        return None
 
 
 def preparar_gold(df, tipo_arquivo):
@@ -231,8 +257,10 @@ def converter_registros(df, tipo_arquivo):
         )
     )
 
+@acompanhar_etapa("gold")
 def ler_arquivo(chave, tipo_arquivo):
     # Le o CSV da trusted e fechamos a resposta mesmo se der erro na leitura
+    verificar_recursos()
     resposta = s3.get_object(Bucket=BUCKET, Key=chave)
     corpo = resposta["Body"]
     try:
@@ -241,6 +269,8 @@ def ler_arquivo(chave, tipo_arquivo):
         corpo.close()
 
     # utf-8-sig também aceita o marcador que alguns programas colocam no começo do CSV
+    verificar_recursos()
+    registrar_log("download_concluido", chave=chave, bytes_recebidos=len(conteudo))
     texto = conteudo.decode("utf-8-sig")
     leitor = csv.reader(io.StringIO(texto), strict=True)
     cabecalho = next(leitor, [])
@@ -253,7 +283,9 @@ def ler_arquivo(chave, tipo_arquivo):
     if not colunas or not all(colunas) or len(set(colunas)) != len(colunas):
         raise ValueError("Cabecalho vazio ou colunas duplicadas")
     
-    for linha in leitor:
+    for numero_linha, linha in enumerate(leitor):
+        if numero_linha % 1000 == 0:
+            verificar_recursos()
         if linha and len(linha) != len(colunas):
             raise ValueError(f"Linha CSV incompleta: {leitor.line_num}")
 
@@ -489,7 +521,10 @@ def montar_lote(grupo, mac, data, tipo, chave, hash_origem):
     
     # Informa o tipo para que o conversor saiba
     # quando deve preservar os nanossegundos.
-    for registro in converter_registros(grupo, tipo):
+    verificar_recursos()
+    for numero_registro, registro in enumerate(converter_registros(grupo, tipo)):
+        if numero_registro % 500 == 0:
+            verificar_recursos()
         lote[campo].append(organizar(registro))
 
     identificar_registros(lote)
@@ -504,9 +539,18 @@ def montar_lote(grupo, mac, data, tipo, chave, hash_origem):
 def preparar_envio(pasta, envios, destino, documento):
     # Guarda o resultado no computador antes de enviar qualquer coisa p bucket
     # Se outro arquivo der erro durante a validação, nada dessa rodada foi publicado ainda
+    if documento.get("tipo_documento") == "resumo_diario" and arquivo_existe(destino):
+        resposta = s3.get_object(Bucket=BUCKET, Key=destino)
+        with resposta["Body"] as corpo:
+            anterior = json.loads(corpo.read())
+        permitidas = gravacoes_permitidas.get()
+        if permitidas is None or permitidas.get(destino) != resposta['ETag']:
+            raise ValueError("Historico externo ou Docker enriquecido: execute a reconciliacao, sem sobrescrever " + destino)
     local = pasta / f"arquivo-{len(envios)}.json"
     conteudo = json.dumps(documento, ensure_ascii=False, allow_nan=False)
+    verificar_recursos(len(conteudo.encode("utf-8")))
     local.write_text(conteudo, encoding="utf-8")
+    registrar_log("json_preparado", destino=destino, bytes_arquivo=local.stat().st_size)
     envios.append((destino, local))
 
 
@@ -514,7 +558,8 @@ def chave_do_lote(referencia):
     return referencia["chave"]
 
 
-def processar_gold():
+@acompanhar_etapa("gold")
+def processar_gold_completo(arquivos=None, datas=None, gerado_em=None, exigir_classificacao=False, verificar_execucao=None, pares_ignorados=None):
     print("Buscando lotes na Silver...")
     diarios = {}
     lotes_atuais = {}
@@ -523,7 +568,8 @@ def processar_gold():
     estados_recursos = {}  # (mac, data) -> AcumuladorEstadoRecursos, estado por núcleo/volume/interface
     previsoes = {}  # (mac, data) -> AcumuladorPrevisao, mesma ideia tambem
     processos_kpis = {}  # (mac, data) -> AcumuladorProcessos, picos de CPU/RAM por processo
-    tokens_por_mac = {}  # mac -> (token_instalacao, token_perfil_servidor), pra consultar limites depois
+    tokens_por_dia = {}  # (mac, data) -> tokens da captura mais recente desse dia
+    instantes_tokens = {}
     envios = []
 
     # O arquivo de IDs evita guardar milhões de identificadores na RAM
@@ -538,10 +584,12 @@ def processar_gold():
             )
             vistos.execute("CREATE INDEX logs_por_dia ON logs_diarios (mac, dia, instante, id)")
             paginador = s3.get_paginator("list_objects_v2")
-            paginas = paginador.paginate(Bucket=BUCKET, Prefix=SILVER)
+            paginas = (paginador.paginate(Bucket=BUCKET, Prefix=SILVER)
+                       if arquivos is None else [{"Contents": arquivos}])
 
             for pagina in paginas:
                 for arquivo in pagina.get("Contents", []):
+                    verificar_recursos()
                     chave = arquivo["Key"]
                     if not chave.lower().endswith(".csv"):
                         continue
@@ -586,6 +634,10 @@ def processar_gold():
 
                         # Até um CSV que cruza meia noite é separado na máquina e no dia corretos
                         for (mac, data), grupo in df.groupby(["ENDERECO_MAC", "DATA"]):
+                            if datas is not None and data not in datas:
+                                continue
+                            if pares_ignorados and (mac, data) in pares_ignorados:
+                                continue
                             lote, campo = montar_lote(grupo, mac, data, tipo, chave, hash_origem)
                             lote_id = lote["lote_id"]
                             destino = f"{GOLD}lotes/maquina={mac}/data={data}/lote={lote_id}/capturas.json"
@@ -614,12 +666,18 @@ def processar_gold():
                             # Guarda os tokens dessa máquina pra consultar os limites na API
                             # só uma vez, depois que todos os arquivos já foram lidos.
                             if tipo == "metricas" and {"TOKEN_INSTALACAO", "TOKEN_PERFIL_SERVIDOR"} <= set(grupo.columns):
-                                token_instalacao = grupo["TOKEN_INSTALACAO"].iloc[0]
-                                token_perfil_servidor = grupo["TOKEN_PERFIL_SERVIDOR"].iloc[0]
-                                if pd.notna(token_instalacao) and pd.notna(token_perfil_servidor):
-                                    tokens_por_mac[mac] = (str(token_instalacao), str(token_perfil_servidor))
+                                com_tokens = grupo.dropna(subset=["TOKEN_INSTALACAO", "TOKEN_PERFIL_SERVIDOR"])
+                                if not com_tokens.empty:
+                                    ultima = com_tokens.sort_values("TIMESTAMP").iloc[-1]
+                                    instante_token = ultima["TIMESTAMP"]
+                                    if chave_dia not in instantes_tokens or instante_token > instantes_tokens[chave_dia]:
+                                        instantes_tokens[chave_dia] = instante_token
+                                        tokens_por_dia[chave_dia] = (str(ultima["TOKEN_INSTALACAO"]), str(ultima["TOKEN_PERFIL_SERVIDOR"]))
 
-                            for registro in lote[campo]:
+                            for numero_registro, registro in enumerate(lote[campo]):
+                                if numero_registro % 500 == 0:
+                                    verificar_recursos()
+                                    registrar_log("acumulacao_progresso", chave=chave, registros_processados=numero_registro)
                                 # O ID é chave primária. Se já apareceu em outro arquivo, o SQLite ignora
                                 # rowcount vale 1 quando inseriu e vale 0 quando era uma repetição
                                 consulta = vistos.execute(
@@ -675,6 +733,8 @@ def processar_gold():
 
                                         para_cada_medida_com_recurso(registro, _alimentar_recurso)
                                         acumulador_recursos.registrar_captura(instante)
+                    except TempoInsuficiente:
+                        raise
                     except Exception as erro:
                         raise ValueError(f"Falha em {chave}: {erro}") from erro
 
@@ -683,11 +743,12 @@ def processar_gold():
 
             # O resumo diário fica separado dos lotes que o Java usa para gerar alertas
             for (mac, data), acumulador in sorted(diarios.items()):
+                verificar_recursos()
                 referencias = sorted(lotes_atuais[(mac, data)], key=chave_do_lote)
                 resumos = acumulador.resultado()
 
                 evolucao = None
-                tokens = tokens_por_mac.get(mac)
+                tokens = tokens_por_dia.get((mac, data))
                 if tokens is not None:
                     if tokens not in cache_limites:
                         cache_limites[tokens] = buscar_limites_perfil(*tokens)
@@ -748,48 +809,81 @@ def processar_gold():
                     diario["evolucao"] = evolucao
                 diario["lotes_atuais"] = referencias
                 # Campos extras pro consumo da dashboard do Marcelo. O que já existia no resumo não muda.
-                # Mesma convenção dos outros: omitimos a chave quando não deu pra calcular.
-                diario["gerado_em"] = pd.Timestamp.now(tz="UTC").isoformat().replace("+00:00", "Z")
+                # Coleções vazias e null deixam explícita a ausência, sem inventar medições.
+                diario["gerado_em"] = gerado_em or pd.Timestamp.now(tz="UTC").isoformat().replace("+00:00", "Z")
                 # False quando a API de limites não respondeu: quem lê não deve tratar a falta de estado como "normal".
                 diario["classificacao_disponivel"] = limites_estado is not None
                 ultima_coleta = estados_recursos[(mac, data)].ultima_coleta_iso()
-                if ultima_coleta is not None:
-                    diario["ultima_coleta"] = ultima_coleta
+                diario["ultima_coleta"] = ultima_coleta
                 ultimo_oom = estados_recursos[(mac, data)].ultimo_oom_iso()
                 if ultimo_oom is not None:
                     diario["ultimo_oom_em"] = ultimo_oom
-                if estado_recursos:
-                    diario["recursos_estado"] = estado_recursos
-                    diario["piores_recursos"] = piores_recursos(estado_recursos)
-                    diario["estado_por_categoria"] = estado_por_categoria(estado_recursos)
+                diario["recursos_estado"] = estado_recursos
+                diario["piores_recursos"] = piores_recursos(estado_recursos)
+                diario["estado_por_categoria"] = estado_por_categoria(estado_recursos)
                 # KPIs de processo (Amanda) ficam isolados do resumo do servidor.
-                # Sem leitura valida, omitimos a chave em vez de gravar None.
+                # Sem leitura válida, destaque=null e ranking=[] para cada KPI.
                 kpis_processos = processos_kpis[(mac, data)].calcular()
-                if (kpis_processos["pico_cpu"]["destaque"] is not None or
-                        kpis_processos["pico_memoria"]["destaque"] is not None):
-                    diario["kpis_processos"] = kpis_processos
+                diario["kpis_processos"] = kpis_processos
+                if exigir_classificacao and ultima_coleta and limites_estado is None:
+                    raise ValueError("Limites indisponiveis: recuperacao historica interrompida")
+                validar_resumo(diario)
                 destino = f"{GOLD}resumos/maquina={mac}/data={data}/resumo.json"
                 preparar_envio(pasta, envios, destino, diario)
 
         # Só chegamos aqui se todos os documentos foram preparados sem erro
         # A pasta temporária é apagada automaticamente no final, inclusive se o envio falhar
         for destino, local in envios:
+            if verificar_execucao is not None:
+                verificar_execucao()
+            # A restauração externa entre preparação e envio também é protegida.
+            condicao = {}
+            if '/resumos/' in destino:
+                etag = (gravacoes_permitidas.get() or {}).get(destino)
+                condicao = {'IfMatch': etag} if etag else {'IfNoneMatch': '*'}
             with local.open("rb") as corpo:
-                s3.put_object(Bucket=BUCKET, Key=destino, Body=corpo, ContentType="application/json")
-            print("Arquivo JSON enviado para:", destino)
+                s3.put_object(Bucket=BUCKET, Key=destino, Body=corpo, ContentType="application/json", **condicao)
+            registrar_log("arquivo_publicado", chave=destino)
     print("Processamento Gold finalizado!")
+    return {
+        "objetos": sorted({destino for destino, _ in envios} |
+                          {ref["chave"] for refs in lotes_atuais.values() for ref in refs})
+    }
+
+# O controle incremental envolve a mesma transformação usada na reconstrução.
+from etl.incremental_gold import executar_incremental, contexto_lambda as _contexto_lambda
+from etl.contrato_gold import validar_resumo
+
+
+def processar_gold(dias_por_execucao=1, reprocessar_datas=None, solicitacao_id=None,
+                   exigir_classificacao=True, simular=False, reconciliar_indice=False):
+    import sys
+    return executar_incremental(sys.modules[__name__], dias_por_execucao,
+                                reprocessar_datas, solicitacao_id,
+                                exigir_classificacao, simular, reconciliar_indice)
+
 
 def lambda_handler(event, context):
-    print("=== Etapa 1: Processando camada Silver (raw/ -> trusted/) ===")
-    processar_silver()
-
-    print("=== Etapa 2: Processando camada Gold (trusted/ -> client/) ===")
-    processar_gold()
-
-    return {
-        "statusCode": 200,
-        "body": json.dumps("Pipeline Silver + Gold finalizado com sucesso!")
-    }
+    event = event or {}
+    token = _contexto_lambda.set(context)
+    try:
+        # Recuperação e simulação nunca passam pela Silver implicitamente.
+        if not (event.get("somente_gold") or event.get("reprocessar_datas") or event.get("simular") or event.get("reconciliar_indice")):
+            processar_silver(chaves_raw=chaves_do_evento(event, BUCKET))
+        resultado = processar_gold(
+            dias_por_execucao=event.get("dias_por_execucao", 1),
+            reprocessar_datas=event.get("reprocessar_datas"),
+            solicitacao_id=event.get("solicitacao_id"),
+            exigir_classificacao=event.get("exigir_classificacao", True),
+            simular=event.get("simular", False),
+            reconciliar_indice=event.get("reconciliar_indice", False),
+        )
+        return {"statusCode": 202 if resultado.get("pendente") else 200,
+                "body": json.dumps(resultado, ensure_ascii=False)}
+    except TempoInsuficiente:
+        return {"statusCode": 202, "body": json.dumps({"pendente": True})}
+    finally:
+        _contexto_lambda.reset(token)
 
 if __name__ == "__main__":
 

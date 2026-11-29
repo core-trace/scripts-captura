@@ -10,3 +10,5 @@ capturas/containers/estado
 teste-local
 teste_local.py
 exemplos
+
+!etl/__init__.py

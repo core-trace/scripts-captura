@@ -1,12 +1,15 @@
 
 import io
+import os
+import json
+from etl.operacao_etl import acompanhar_etapa, registrar_log, verificar_recursos, contexto_lambda, chaves_do_evento, TempoInsuficiente
 import time
 import boto3
 import numpy as np
 import pandas as pd
 from botocore.exceptions import ClientError
 
-BUCKET = "buckettavares"
+BUCKET = os.environ.get("BUCKET_DESTINO", "bucket-coretrace")
 BRONZE = "raw/"
 SILVER = "trusted/"
 
@@ -14,6 +17,8 @@ s3 = boto3.client("s3")
 
 CAMPOS_TEXTO = {
     "timestamp",
+    "token_instalacao",
+    "token_perfil_servidor",
     "endereco_mac",
     "nome",
     "usuario",
@@ -251,6 +256,7 @@ def transformar_dados(df, tipo_arquivo):
     ]
 
     for coluna in colunas_numericas:
+        verificar_recursos()
 
         numeros = pd.to_numeric(
             df[coluna],
@@ -315,22 +321,22 @@ def transformar_dados(df, tipo_arquivo):
     return df
 
 
-def processar_arquivos():
+@acompanhar_etapa("silver")
+def processar_arquivos(chaves_raw=None):
 
     print("Buscando arquivos na Bronze...")
 
-    paginator = s3.get_paginator("list_objects_v2")
-
-    paginas = paginator.paginate(
-        Bucket=BUCKET,
-        Prefix=BRONZE
-    )
+    chaves_raw = chaves_do_evento({"chaves_raw": chaves_raw}, BUCKET)
+    paginas = ([{"Contents": [{"Key": k} for k in chaves_raw]}] if chaves_raw is not None
+               else s3.get_paginator("list_objects_v2").paginate(Bucket=BUCKET, Prefix=BRONZE))
 
     for pagina in paginas:
 
         for arquivo in pagina.get("Contents", []):
 
+            verificar_recursos()
             chave = arquivo["Key"]
+            registrar_log("arquivo_inicio", "silver", chave=chave)
             nome_arquivo = chave.rsplit("/", 1)[-1]
 
             if not nome_arquivo.lower().endswith(".csv"):
@@ -345,7 +351,9 @@ def processar_arquivos():
                     Key=chave
                 )
 
-                conteudo = resposta["Body"].read()
+                with resposta["Body"] as corpo:
+                    conteudo = corpo.read()
+                verificar_recursos()
 
                 df = pd.read_csv(
                     io.BytesIO(conteudo),
@@ -353,12 +361,10 @@ def processar_arquivos():
                     # Aceitar qualquer separador
                     sep=None,
                     engine="python",
-                    dtype={
-                        "ENDERECO_MAC": "string",
-                        "NOME": "string",
-                        "USUARIO": "string",
-                        "CONTAINER": "string"
-                    }
+                    # Leia como texto antes da inferência: preserva zeros dos tokens,
+                    # inclusive quando o cabeçalho usa minúsculas.
+                    dtype="string",
+                    keep_default_na=False
                 )
 
                 tipo_arquivo = identificar_tipo(df)
@@ -404,6 +410,7 @@ def processar_arquivos():
                     ):
                         raise
 
+                verificar_recursos()
                 df_limpo = transformar_dados(
                     df,
                     tipo_arquivo
@@ -428,6 +435,7 @@ def processar_arquivos():
                         date_format="%Y-%m-%d %H:%M:%S"
                     )
 
+                verificar_recursos()
                 s3.put_object(
                     Bucket=BUCKET,
                     Key=destino,
@@ -435,7 +443,7 @@ def processar_arquivos():
                     ContentType="text/csv; charset=utf-8"
                 )
 
-                print("Arquivo enviado para:", destino)
+                registrar_log("arquivo_publicado", "silver", chave=destino, linhas=len(df_limpo))
 
             except (
                 ValueError,
@@ -454,11 +462,14 @@ def processar_arquivos():
     print("\nTratamento finalizado!")
 
 def lambda_handler(event, context):
-    processar_arquivos()
-    return {
-        "statusCode": 200,
-        "body": "Tratamento Silver finalizado com sucesso!"
-    }
+    token = contexto_lambda.set(context)
+    try:
+        processar_arquivos(chaves_do_evento(event or {}, BUCKET))
+        return {"statusCode": 200, "body": json.dumps({"pendente": False})}
+    except TempoInsuficiente:
+        return {"statusCode": 202, "body": json.dumps({"pendente": True, "etapa": "silver"})}
+    finally:
+        contexto_lambda.reset(token)
 
 
 if __name__ == "__main__":
